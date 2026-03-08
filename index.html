@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MathQuest</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.2.0",
+        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+        "lucide-react": "https://esm.sh/lucide-react@0.292.0",
+        "firebase/app": "https://esm.sh/firebase@10.8.1/app",
+        "firebase/auth": "https://esm.sh/firebase@10.8.1/auth",
+        "firebase/firestore": "https://esm.sh/firebase@10.8.1/firestore"
+      }
+    }
+    </script>
+
+    <script>
+        window.__firebase_config = JSON.stringify({
+            apiKey: "demo", authDomain: "demo", projectId: "demo", storageBucket: "demo", messagingSenderId: "demo", appId: "demo"
+        });
+        window.__app_id = "mathquest-local";
+    </script>
+</head>
+<body class="bg-slate-50">
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from 'firebase/auth';
+import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot } from 'firebase/firestore';
+import { 
+  Play, BookOpen, Trophy, Star, CheckCircle, Menu, X, ChevronRight, ChevronLeft,
+  Video, ArrowLeft, Award, Sparkles, Loader2, MessageCircle, Send, Brain,
+  Gamepad2, AlertCircle, Layers, RotateCcw, FileQuestion, Mountain, Flame,
+  Medal, Lock, User, LogOut, Settings, HelpCircle, Hash, Divide, Shapes,
+  Ruler, BarChart3, Dices, Repeat, Check, Volume2, StopCircle
+} from 'lucide-react';
+
+// --- FIREBASE KURULUMU ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'mathquest-v5-curriculum';
+
+// --- GEMINI API ---
+const apiKey = "AIzaSyBCh7q2FU_vCk1Kymq3BkpH4k8M10CXBSE"; 
+const callGemini = async (inputContent, systemInstruction = "") => {
+  try {
+    const contents = typeof inputContent === 'string' 
+      ? [{ role: "user", parts: [{ text: inputContent }] }] 
+      : inputContent;
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: systemInstruction }] } }) }
+    );
+    const data = await response.json();
+    return data.candidates?.[0]?.content?.parts?.[0]?.text || "Bağlantı koptu.";
+  } catch (error) { return "Hata oluştu."; }
+};
+
+const callGeminiTTS = async (text) => {
+  try {
+    const speakableText = text.replace(/\*\*/g, '').replace(/###/g, '');
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`,
+      {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: speakableText }] }], generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } } }, model: "gemini-2.5-flash-preview-tts" })
+      }
+    );
+    const data = await response.json();
+    return data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  } catch (e) { return null; }
+};
+
+const pcmToWav = (base64PCM) => {
+  const binaryString = window.atob(base64PCM);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) { bytes[i] = binaryString.charCodeAt(i); }
+  const buffer = new ArrayBuffer(44 + bytes.byteLength);
+  const view = new DataView(buffer);
+  const writeString = (view, offset, string) => { for (let i = 0; i < string.length; i++) view.setUint8(offset + i, string.charCodeAt(i)); };
+  writeString(view, 0, 'RIFF'); view.setUint32(4, 36 + bytes.byteLength, true); writeString(view, 8, 'WAVE'); writeString(view, 12, 'fmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, 24000, true); view.setUint32(28, 48000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeString(view, 36, 'data'); view.setUint32(40, bytes.byteLength, true); new Uint8Array(buffer, 44).set(bytes);
+  return new Blob([buffer], { type: 'audio/wav' });
+};
+
+const cleanArtifacts = (text) => {
+  if (typeof text !== 'string') return "";
+  return text.replace(/\$\$/g, '').replace(/\\text\{/g, '').replace(/\\/g, '').replace(/\[\s*\]/g, '').replace(/\{\s*\}/g, '').replace(/#{1,6}\s?/g, ''); 
+};
+
+const getRankInfo = (streak) => {
+  if (streak < 7) return { title: "Bebek Adımı", color: "text-blue-500", bg: "bg-blue-50", icon: "🌱" };
+  return { title: "Acemi Matematikçi", color: "text-amber-600", bg: "bg-amber-50", icon: "🧙‍♂️" };
+};
+
+// --- MÜFREDAT BİLGİSİ (TAM VE EKSİKSİZ) ---
+const GRADE_5_CURRICULUM = `
+SENİN REHBERİN OLACAK 5. SINIF ÖĞRENME ÇIKTILARI (KAZANIMLAR):
+
+1. TEMA: SAYILAR VE NİCELİKLER
+- MAT.5.1.1: Altı basamaklı ve çok basamaklı sayıları okuma/yazma. Bölük kavramı ve örüntüler.
+- MAT.5.1.2: Doğal sayılarla dört işlem problemleri. Strateji geliştirme, tahmin etme, modelleme.
+- MAT.5.1.3: Kesirlerin farklı gösterimleri (bileşik, tam sayılı). Modelleme (sayı doğrusu, şekil).
+- MAT.5.1.4: Kesirleri karşılaştırma. Varsayımda bulunma ve doğrulama.
+
+2. TEMA: İŞLEMLERLE CEBİRSEL DÜŞÜNME
+- MAT.5.2.1: Eşitliğin korunumu. İşlem özellikleri (değişme, birleşme, dağılma).
+- MAT.5.2.2: İşlem önceliği (parantezli işlemler).
+- MAT.5.2.3: Sayı ve şekil örüntüleri. Kuralı bulma ve devam ettirme.
+- MAT.5.2.4: Algoritmik düşünme. İşlem adımlarını takip etme.
+
+3. TEMA: GEOMETRİK ŞEKİLLER
+- MAT.5.3.1 - 5.3.2: Temel çizimler (nokta, doğru, ışın, açı, dikme, paralel). Araç kullanımı (cetvel, gönye).
+- MAT.5.3.3 - 5.3.4: Açı çeşitleri ve ölçme. Kesişen doğruların oluşturduğu açılar.
+- MAT.5.3.5 - 5.3.6: Çokgenler. Kenar ve açı özelliklerine göre sınıflandırma.
+- MAT.5.3.7: Çember ve üçgen inşası. Üçgen çeşitleri (eşkenar, ikizkenar, çeşitkenar).
+
+4. TEMA: GEOMETRİK NİCELİKLER
+- MAT.5.4.1: Dikdörtgenin çevre uzunluğu. Aynı çevreye sahip farklı dikdörtgenler.
+- MAT.5.4.2: Alan kavramı. Birim karelerle alan ölçme.
+- MAT.5.4.3: Alan ve çevre ilişkisi. Alanı verilen şeklin kenarlarını bulma.
+- MAT.5.4.4: Çevre ve alan problemleri. Strateji geliştirme.
+
+5. TEMA: İSTATİSTİKSEL ARAŞTIRMA SÜRECİ
+- MAT.5.5.1: Araştırma sorusu oluşturma. Veri toplama (anket). Sıklık tablosu ve sütun grafiği.
+- MAT.5.5.2: Verileri yorumlama. Grafikleri okuma ve hatalı yorumları tespit etme.
+
+6. TEMA: VERİDEN OLASILIĞA
+- MAT.5.6.1: Olasılık kavramı. 0 (imkânsız) ile 1 (kesin) arası değerler.
+- MAT.5.6.2: Olayları "az olasılıklı", "çok olasılıklı" veya "eşit olasılıklı" olarak sınıflandırma.
+
+BU KAZANIMLAR DIŞINA ÇIKMA. Lise seviyesindeki (türev, limit, karmaşık sayılar vb.) kavramları asla kullanma.
+`;
+
+// --- BİLEŞENLER ---
+const Card = ({ children, className = '' }) => <div className={`bg-white rounded-3xl shadow-sm border border-slate-100 p-6 ${className}`}>{children}</div>;
+
+const Button = ({ children, onClick, variant = 'primary', className = '', disabled = false }) => {
+  const baseStyle = "px-6 py-3 rounded-xl font-bold transition-all transform hover:scale-[1.02] active:scale-95 shadow-md flex items-center justify-center gap-2 disabled:opacity-50";
+  const variants = {
+    primary: "bg-blue-600 text-white hover:bg-blue-700",
+    secondary: "bg-white text-blue-600 border-2 border-blue-100 hover:border-blue-300",
+    success: "bg-green-500 text-white hover:bg-green-600",
+    outline: "border-2 border-slate-200 text-slate-600 hover:border-slate-400",
+    danger: "bg-red-50 text-red-600 hover:bg-red-100"
+  };
+  return <button onClick={onClick} disabled={disabled} className={`${baseStyle} ${variants[variant]} ${className}`}>{children}</button>;
+};
+
+const TypingMessage = ({ content, isUserMessage, isAlreadyTyped, onComplete, onUpdate }) => {
+  const safeContent = typeof content === 'string' ? content : "";
+  const [displayedContent, setDisplayedContent] = useState((isUserMessage || isAlreadyTyped) ? safeContent : "");
+  const [isTyping, setIsTyping] = useState(!(isUserMessage || isAlreadyTyped));
+
+  useEffect(() => {
+    if (isUserMessage || isAlreadyTyped) { setDisplayedContent(safeContent); setIsTyping(false); return; }
+    let index = 0;
+    const interval = setInterval(() => {
+      if (index < safeContent.length) { 
+        setDisplayedContent(safeContent.substring(0, index + 1)); 
+        index++; 
+        if(onUpdate) onUpdate();
+      } else { 
+        clearInterval(interval); 
+        setIsTyping(false); 
+        if (onComplete) onComplete(); 
+      }
+    }, 20);
+    return () => clearInterval(interval);
+  }, [safeContent, isUserMessage, isAlreadyTyped, onComplete]);
+
+  return (
+    <div className={`text-sm leading-relaxed space-y-1 ${isUserMessage ? 'text-white' : 'text-slate-700'}`}>
+      {displayedContent.split('\n').map((line, i) => (
+        <div key={i} className="min-h-[1.5em]">{line.split(/(\*\*.*?\*\*)/g).map((part, pi) => part.startsWith('**') ? <strong key={pi} className={isUserMessage ? "text-white" : "text-teal-700"}>{cleanArtifacts(part.slice(2, -2))}</strong> : cleanArtifacts(part))}</div>
+      ))}
+      {isTyping && <span className="inline-block w-2 h-4 ml-1 bg-teal-500 animate-pulse">|</span>}
+    </div>
+  );
+};
+
+// --- DATA ---
+const GRADES = [
+  { id: 5, label: "5. Sınıf", color: "bg-emerald-500", icon: "🌟", topics: ["Sayılar", "Geometri", "Veri"] },
+  { id: 6, label: "6. Sınıf", color: "bg-blue-500", icon: "🚀", topics: ["Oranlar", "Tam Sayılar", "Veri Analizi"] },
+  { id: 7, label: "7. Sınıf", color: "bg-violet-500", icon: "⚡", topics: ["Orantı", "Cebirsel İfadeler", "Olasılık"] },
+  { id: 8, label: "8. Sınıf", color: "bg-orange-500", icon: "🔥", topics: ["Doğrusal Denklemler", "Fonksiyonlar", "Pisagor"] },
+];
+
+const ALL_THEMES = {
+  5: [
+    { id: '5_t1_1', title: "1.TEMA: SAYILAR VE NİCELİKLER (1)", icon: <Hash size={22} />, color: "text-blue-500", bg: "bg-blue-50" },
+    { id: '5_t1_2', title: "1.TEMA: SAYILAR VE NİCELİKLER (2)", icon: <Star size={22} />, color: "text-amber-500", bg: "bg-amber-50" },
+    { id: '5_t2', title: "2.TEMA: İŞLEMLERLE CEBİRSEL DÜŞÜNME", icon: <Divide size={22} />, color: "text-emerald-500", bg: "bg-emerald-50" },
+    { id: '5_t3', title: "3.TEMA: GEOMETRİK ŞEKİLLER", icon: <Shapes size={22} />, color: "text-purple-500", bg: "bg-purple-50" },
+    { id: '5_t4', title: "4.TEMA: GEOMETRİK NİCELİKLER", icon: <Ruler size={22} />, color: "text-rose-500", bg: "bg-rose-50" },
+    { id: '5_t5', title: "5.TEMA: İSTATİSTİKSEL ARAŞTIRMA SÜRECİ", icon: <BarChart3 size={22} />, color: "text-indigo-500", bg: "bg-indigo-50" },
+    { id: '5_t6', title: "6.TEMA: VERİDEN OLASILIĞA", icon: <Dices size={22} />, color: "text-teal-500", bg: "bg-teal-50" },
+  ],
+  6: [{ id: '6_t1', title: "1.TEMA: 6. SINIF KONULARI", icon: <Hash size={22} />, color: "text-blue-500", bg: "bg-blue-50" }],
+  7: [{ id: '7_t1', title: "1.TEMA: 7. SINIF KONULARI", icon: <Hash size={22} />, color: "text-blue-500", bg: "bg-blue-50" }],
+  8: [{ id: '8_t1', title: "1.TEMA: 8. SINIF KONULARI", icon: <Hash size={22} />, color: "text-blue-500", bg: "bg-blue-50" }],
+};
+
+const SPECIAL_TESTS = {
+  '5_5_t1_1_1': [
+    {
+      id: 'abacus_q1',
+      title: "Abaküs Problemi",
+      type: "abacus",
+      data: { config: [2, 1, 3, 2, 2, 3, 2, 1, 1] },
+      question: "Bir abaküse boncuklar dizilerek 424 334 323 sayısı oluşturulmuştur. Abaküs yere düşmüş ve bazı boncuklar çıkmıştır. Düşen 8 boncuğun tamamı, her çubuğa en az bir tane gelecek şekilde eklenirse elde edilecek **en büyük** sayı kaçtır?",
+      questionText: "Düşen boncuklar her çubuğa en az bir tane eklenerek elde edilecek en büyük sayı kaçtır?",
+      options: ["324 334 324", "424 334 322", "524 334 322", "533 334 322"],
+      correct: 3,
+      explanationContext: "En büyük sayıyı elde etmek için, elimizdeki fazla boncukları basamak değeri en yüksek olan (en soldaki) çubuğa eklemeliyiz. Diğer çubuklara sadece 1'er tane koyup kalanı başa ekleriz."
+    },
+    {
+      id: 'mountain_q2',
+      title: "Mola Yeri Problemi",
+      type: "mountains",
+      data: { mountains: [{ name: "Everest", h: 8848 }, { name: "Annapurna", h: 8091 }] },
+      question: "Everest (8848m) ve Annapurna (8091m) dağlarına 5000m'den tırmanmaya başlayan dağcılar, sırasıyla her 40m ve 80m'de mola veriyor. Son molaların verildiği yüksekliklerin toplamı kaçtır?",
+      questionText: "Everest ve Annapurna tırmanışında son molaların yükseklikleri toplamı kaçtır?",
+      options: ["16 000", "16 800", "16 880", "16 920"],
+      correct: 2,
+      explanationContext: "Everest için: 8848-5000=3848m tırmanış. 3848/40 kalan 8. Son mola 8840m. Annapurna için: 8091-5000=3091m tırmanış. 3091/80 kalan 51. Son mola 8040m. Toplam: 16880m."
+    }
+  ]
+};
+
+const VisualQuestion = ({ type, data }) => {
+  if (!data) return null;
+  if (type === 'abacus' && data.config) {
+    return (
+      <div className="w-full h-80 flex items-center justify-center bg-orange-50/50 rounded-xl border-2 border-orange-100 p-6">
+        <svg width="360" height="240" viewBox="0 0 360 240" className="drop-shadow-lg">
+          <defs><linearGradient id="wood" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#d97706"/><stop offset="100%" stopColor="#92400e"/></linearGradient><linearGradient id="bead" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stopColor="#38bdf8"/><stop offset="100%" stopColor="#0ea5e9"/></linearGradient></defs>
+          <rect x="10" y="200" width="340" height="30" rx="4" fill="url(#wood)" />
+          {data.config.map((count, i) => {
+            const x = 45 + i * 33;
+            return <g key={i}><rect x={x-2} y="30" width="4" height="175" fill="#d97706" rx="2" />{Array.from({length:count}).map((_, j) => <rect key={j} x={x-14} y={182-j*20} width="28" height="16" rx="3" fill="url(#bead)" stroke="#0284c7" strokeWidth="0.5" />)}</g>;
+          })}
+        </svg>
+      </div>
+    );
+  }
+  if (type === 'mountains') {
+    return (
+      <div className="w-full bg-sky-50 rounded-2xl border-2 border-sky-100 p-4 flex justify-around items-end h-64 overflow-hidden relative">
+        <div className="flex flex-col items-center relative z-10"><div className="text-xs font-black text-slate-700 mb-1 bg-white/80 px-2 py-0.5 rounded-full shadow-sm">8848 m</div><svg width="120" height="160" viewBox="0 0 120 160"><path d="M60 10 L10 160 L110 160 Z" fill="#b45309" stroke="#92400e" strokeWidth="2" /><path d="M60 10 L45 40 Q60 50 75 40 Z" fill="white" /><text x="60" y="150" textAnchor="middle" fill="white" fontSize="10" fontWeight="bold">Everest</text></svg></div>
+        <div className="flex flex-col items-center relative z-10"><div className="text-xs font-black text-slate-700 mb-1 bg-white/80 px-2 py-0.5 rounded-full shadow-sm">8091 m</div><svg width="100" height="140" viewBox="0 0 100 140"><path d="M50 10 L5 140 L95 140 Z" fill="#d97706" stroke="#b45309" strokeWidth="2" /><path d="M50 10 L40 35 Q50 45 60 35 Z" fill="white" /><text x="50" y="130" textAnchor="middle" fill="white" fontSize="10" fontWeight="bold">Annapurna</text></svg></div>
+        <div className="absolute bottom-10 left-0 right-0 h-0.5 bg-indigo-400/30 border-t border-dashed border-indigo-400"></div>
+      </div>
+    );
+  }
+  return null;
+};
+
+const IncorrectModal = ({ isOpen, explanation, isLoading, onClose }) => {
+  if (!isOpen) return null;
+  return (
+    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+      <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl p-6 relative">
+        <div className="absolute top-0 left-0 right-0 h-2 bg-red-500 rounded-t-3xl"></div>
+        <div className="flex items-start gap-4 mb-4"><div className="bg-red-100 p-3 rounded-full text-red-600"><AlertCircle size={32} /></div><div><h3 className="text-xl font-bold">Ufak bir hata oldu!</h3><p className="text-slate-500 text-sm">Mathista açıklıyor...</p></div></div>
+        <div className="bg-slate-50 p-4 rounded-2xl mb-6 max-h-[300px] overflow-y-auto text-slate-700 text-sm leading-relaxed border border-slate-100">
+          {isLoading ? (<div className="flex items-center gap-2 text-slate-400"><Loader2 size={16} className="animate-spin" /> Analiz ediliyor...</div>) : (<TypingMessage content={explanation} isUserMessage={false} />)}
+        </div>
+        <button onClick={onClose} className="w-full bg-slate-800 text-white py-3 rounded-xl font-bold hover:bg-slate-900 transition-colors">Tamam, Anladım</button>
+      </div>
+    </div>
+  );
+};
+
+const MathistaChat = ({ isModal = true, onClose, userData }) => {
+  const [messages, setMessages] = useState([{ role: 'assistant', text: `Merhaba ${userData?.username || 'Kaşif'}! 👋 Ben Mathista.`, isTyped: true, audioUrl: null }]);
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [playingAudioIndex, setPlayingAudioIndex] = useState(null);
+  const audioRef = useRef(new Audio());
+  const scrollRef = useRef(null);
+
+  const scrollToBottom = () => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; };
+  useEffect(() => scrollToBottom(), [messages]);
+
+  const send = async () => {
+    if (!input.trim()) return;
+    const msg = { role: 'user', text: input, isTyped: true };
+    setMessages(prev => [...prev, msg]); setInput(""); setLoading(true);
+    // GÜNCELLENMİŞ ÖĞRETMEN PROMPT'U BURADA ENTEGRE EDİLDİ
+    const prompt = `
+      KİMLİK: Sen Mathista'sın. Ortaokul matematik öğretmenisin. 
+      ÖĞRENCİ: ${userData?.grade || 5}. Sınıf.
+      MÜFREDAT: ${GRADE_5_CURRICULUM}
+      KURALLAR:
+      1. ASLA kodlama/LaTeX sembolleri kullanma. (*, /, ^, sqrt YASAK).
+      2. Doğal matematik dili kullan: (×, ÷, ², √, ½).
+      3. Cevabı direkt verme, öğrenciyi düşündür.
+      4. Yanlış cevaplarsa motive et, doğrusunu adım adım buldur.
+      5. Samimi ve doğal ol, robot gibi konuşma.
+    `;
+    const reply = await callGemini([...messages, msg].map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.text }] })), prompt);
+    setMessages(prev => [...prev, { role: 'assistant', text: reply, isTyped: false, audioUrl: null }]);
+    setLoading(false);
+  };
+
+  const playMessage = async (text, index) => {
+    if (playingAudioIndex === index) { audioRef.current.pause(); setPlayingAudioIndex(null); return; }
+    if (playingAudioIndex !== null) audioRef.current.pause();
+    if (messages[index].audioUrl) { audioRef.current.src = messages[index].audioUrl; audioRef.current.play(); setPlayingAudioIndex(index); return; }
+    const base64 = await callGeminiTTS(text);
+    if (base64) {
+      const url = URL.createObjectURL(pcmToWav(base64));
+      setMessages(p => p.map((m, i) => i === index ? { ...m, audioUrl: url } : m));
+      audioRef.current.src = url; audioRef.current.play(); setPlayingAudioIndex(index);
+      audioRef.current.onended = () => setPlayingAudioIndex(null);
+    }
+  };
+
+  return (
+    <div className={isModal ? "flex flex-col bg-white w-full max-w-md h-[600px] rounded-3xl overflow-hidden border border-slate-200 shadow-2xl relative" : "flex flex-col bg-white h-full rounded-3xl overflow-hidden border border-slate-100 shadow-sm"}>
+      <div className="bg-gradient-to-r from-teal-500 to-emerald-500 p-4 text-white flex justify-between items-center">
+        <div className="flex items-center gap-3"><Brain size={24} /><div><h3 className="font-bold">Mathista</h3><p className="text-xs opacity-80">Matematik Öğretmenin</p></div></div>
+        {isModal && <button onClick={onClose} className="hover:bg-white/20 p-2 rounded-full"><X size={20} /></button>}
+      </div>
+      <div className="flex-1 overflow-y-auto p-6 space-y-4 bg-slate-50/50 custom-scrollbar" ref={scrollRef}>
+        {messages.map((m, idx) => (
+          <div key={idx} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+            <div className={`max-w-[85%] p-4 rounded-2xl shadow-sm relative group ${m.role === 'user' ? 'bg-blue-600 text-white' : 'bg-white text-slate-700 border border-slate-100'}`}>
+              {m.role === 'assistant' && (
+                <button onClick={() => playMessage(m.text, idx)} className="absolute -right-10 top-2 p-2 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 hover:text-teal-600 opacity-0 group-hover:opacity-100 transition-opacity">
+                  {playingAudioIndex === idx ? <StopCircle size={18} className="text-red-500" /> : <Volume2 size={18} />}
+                </button>
+              )}
+              <TypingMessage content={m.text} isUserMessage={m.role === 'user'} isAlreadyTyped={m.isTyped} onComplete={() => setMessages(p => p.map((msg, i) => i === idx ? { ...msg, isTyped: true } : msg))} onUpdate={scrollToBottom} />
+            </div>
+          </div>
+        ))}
+        {loading && <div className="flex justify-start"><div className="bg-white p-4 rounded-2xl border shadow-sm"><Loader2 size={16} className="animate-spin text-teal-500" /></div></div>}
+      </div>
+      <div className="p-4 bg-white border-t flex gap-2"><input type="text" value={input} onChange={(e) => setInput(e.target.value)} onKeyPress={(e) => e.key === 'Enter' && send()} placeholder="Bir şey sor..." className="flex-1 bg-slate-100 rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-teal-500" /><button onClick={send} className="bg-teal-500 text-white p-3 rounded-xl hover:bg-teal-600"><Send size={20} /></button></div>
+    </div>
+  );
+};
+
+const MathBackground = () => (
+  <div className="absolute inset-0 pointer-events-none overflow-hidden select-none bg-slate-100 z-0">
+    <div className="absolute -inset-[100%] flex flex-col justify-around rotate-[-25deg] opacity-50">
+      {[...Array(15)].map((_, i) => (
+        <div key={i} className={`relative flex whitespace-nowrap overflow-hidden py-6 ${i % 2 === 0 ? 'animate-diagonal' : 'animate-diagonal-delayed'}`}>
+          <span className="text-3xl font-black text-blue-900 mx-4 opacity-60 uppercase drop-shadow-sm">π Σ √x ∞ a²+b²=c² ∫ x/y Δ f(x) ≈ 3.14 E=mc² sin(θ) log(n) x+y=z 90° A=πr² n! cos(α) x² y³ √144=12 10÷2=5</span>
+          <span className="text-3xl font-black text-blue-900 mx-4 opacity-60 uppercase drop-shadow-sm">π Σ √x ∞ a²+b²=c² ∫ x/y Δ f(x) ≈ 3.14 E=mc² sin(θ) log(n) x+y=z 90° A=πr² n! cos(α) x² y³ √144=12 10÷2=5</span>
+        </div>
+      ))}
+    </div>
+    <div className="absolute inset-0 bg-gradient-to-b from-slate-100 via-transparent to-slate-100 z-10"></div>
+  </div>
+);
+
+const MaintenanceView = ({ onBack, title = "Şu an Bakımdayız!", desc }) => (
+  <div className="h-full flex flex-col items-center justify-center text-center animate-in zoom-in">
+    {onBack && <button onClick={onBack} className="absolute top-10 left-10 flex items-center gap-2 text-slate-400 hover:text-blue-600 font-bold transition-colors"><ArrowLeft size={20} /> Geri Dön</button>}
+    <div className="w-24 h-24 bg-amber-100 text-amber-600 rounded-3xl flex items-center justify-center mb-8 shadow-inner"><Settings size={48} className="animate-spin-slow" /></div>
+    <h2 className="text-4xl font-black text-slate-800 mb-4 uppercase">{title}</h2>
+    <p className="text-slate-400 font-medium max-w-md">{desc || "Bu içerikleri senin için en harika hale getiriyoruz. Çok yakında buradayız!"}</p>
+  </div>
+);
+
+const Hero = () => (
+  <div className="relative overflow-hidden bg-blue-50 py-16 sm:py-24">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 text-center">
+      <h1 className="text-5xl md:text-7xl font-black text-slate-800 mb-6 tracking-tight">Matematik artık çok <span className="text-transparent bg-clip-text bg-gradient-to-r from-blue-600 to-indigo-500">Akıllı</span>.</h1>
+      <p className="text-xl text-slate-600 max-w-2xl mx-auto mb-10 leading-relaxed">Sınıfını seç, ister video izle ister test çöz. Takıldığın her an Mathista yanında!</p>
+      <div className="flex flex-col sm:flex-row justify-center gap-4"><Button onClick={() => window.scrollTo({ top: 500, behavior: 'smooth' })}>Sınıfını Seç</Button></div>
+    </div>
+  </div>
+);
+
+const GradeSelection = ({ onSelect }) => (
+  <div className="max-w-7xl mx-auto px-4 py-16">
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+      {GRADES.map((grade) => (
+        <div key={grade.id} onClick={() => onSelect(grade.id)} className="group cursor-pointer rounded-3xl bg-white shadow-md border-2 border-transparent hover:border-blue-500 transition-all duration-300 hover:-translate-y-2 overflow-hidden">
+          <div className={`h-24 ${grade.color} flex items-center justify-center text-5xl`}>{grade.icon}</div>
+          <div className="p-6 text-center"><h3 className="text-2xl font-bold mb-2">{grade.label}</h3><p className="text-slate-500 text-sm mb-4">{grade.topics.join(' • ')}</p><span className="text-blue-600 font-bold flex items-center justify-center gap-1">İçeriğe Git <ChevronRight size={16} /></span></div>
+        </div>
+      ))}
+    </div>
+  </div>
+);
+
+const TestZone = ({ selectedGrade, selectedTopic, currentTestId, setActivePage, userAnswers, setUserAnswers, setExplanationModal }) => {
+  const testKey = selectedTopic?.id && currentTestId ? `${selectedTopic.id}_${currentTestId}` : null;
+  const testQuestions = testKey && SPECIAL_TESTS[testKey] ? SPECIAL_TESTS[testKey] : [];
+  const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
+  const question = testQuestions[currentQuestionIndex];
+
+  const handleAnswer = async (idx) => {
+    if (userAnswers[question.id] !== undefined) return;
+    setUserAnswers({ ...userAnswers, [question.id]: idx });
+    if (idx !== question.correct) {
+      setExplanationModal({ open: true, text: "", loading: true });
+      const exp = await callGemini(`Soru: ${question.questionText}. Yanlış Cevap: ${question.options[idx]}. Açıkla.`);
+      setExplanationModal({ open: true, text: exp, loading: false });
+    }
+  };
+
+  if (!question) return <MaintenanceView onBack={() => setActivePage('test_selection')} title="Sorular Hazırlanıyor" />;
+
+  return (
+    <div className="max-w-4xl mx-auto px-4 py-12">
+      <button onClick={() => setActivePage('test_selection')} className="flex gap-2 text-slate-500 mb-6 font-bold"><ArrowLeft /> Geri</button>
+      <div className="bg-white p-8 rounded-3xl shadow-sm border border-slate-100">
+         <h2 className="text-xl font-bold mb-6">{question.title}</h2>
+         <VisualQuestion type={question.type} data={question.data} />
+         <div className="mt-8 text-lg">{question.question}</div>
+         <div className="mt-8 space-y-3">
+           {question.options.map((opt, i) => (
+             <button key={i} onClick={() => handleAnswer(i)} disabled={userAnswers[question.id] !== undefined} className={`w-full p-4 rounded-xl text-left border-2 font-bold ${userAnswers[question.id] === i ? (i === question.correct ? 'border-green-500 bg-green-50 text-green-700' : 'border-red-400 bg-red-50 text-red-700') : 'border-slate-100 hover:border-blue-300'}`}>{opt}</button>
+           ))}
+         </div>
+      </div>
+      <div className="flex justify-between mt-12 pt-8 border-t">
+        <Button onClick={() => setCurrentQuestionIndex(prev => prev - 1)} disabled={currentQuestionIndex === 0} variant="outline">Önceki</Button>
+        <div className="flex gap-2">{testQuestions.map((_, i) => (<div key={i} className={`h-2 w-8 rounded-full transition-all ${i === currentQuestionIndex ? 'bg-indigo-600' : userAnswers[testQuestions[i].id] !== undefined ? 'bg-green-400' : 'bg-slate-200'}`} />))}</div>
+        <Button onClick={() => setCurrentQuestionIndex(prev => prev + 1)} disabled={currentQuestionIndex === testQuestions.length - 1}>Sonraki</Button>
+      </div>
+    </div>
+  );
+};
+
+// --- ANA UYGULAMA ---
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [userData, setUserData] = useState(null);
+  const [activePage, setActivePage] = useState('login'); 
+  const [authLoading, setAuthLoading] = useState(true);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [gradeSelect, setGradeSelect] = useState(5);
+  const [loginError, setLoginError] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
+  const [selectedTheme, setSelectedTheme] = useState(null);
+  const [isSubMaintenance, setIsSubMaintenance] = useState(false);
+  const [showMathistaModal, setShowMathistaModal] = useState(false);
+  const [currentTestId, setCurrentTestId] = useState(null);
+  const [userAnswers, setUserAnswers] = useState({});
+  const [explanationModal, setExplanationModal] = useState({ open: false, text: "", loading: false });
+
+  useEffect(() => {
+    const initApp = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) await signInWithCustomToken(auth, __initial_auth_token);
+        else await signInAnonymously(auth);
+        
+        const admins = [{ u: "Emirjanus", p: "24098614", g: 5 }, { u: "Hasan", p: "1905", g: 6 }, { u: "Naime", p: "1903", g: 7 }, { u: "Dexter", p: "Morgan", g: 8 }];
+        for (const adm of admins) {
+          const ref = doc(db, 'artifacts', appId, 'public', 'data', 'userRegistry', adm.u.toLowerCase().trim());
+          const snap = await getDoc(ref);
+          if (!snap.exists()) await setDoc(ref, { username: adm.u, password: adm.p, grade: adm.g, streak: 5 });
+        }
+      } catch (err) {}
+      setAuthLoading(false);
+    };
+    initApp();
+    return onAuthStateChanged(auth, setUser);
+  }, []);
+
+  const handleLogin = async (e) => {
+    e.preventDefault(); if (!user) return; setAuthLoading(true);
+    try {
+      const snap = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'userRegistry', username.toLowerCase().trim()));
+      if (snap.exists() && snap.data().password === password) { setUserData(snap.data()); setActivePage('profil'); setLoginError(""); } 
+      else { setLoginError("Bilgiler yanlış."); }
+    } catch (err) { setLoginError("Hata oluştu."); }
+    setAuthLoading(false);
+  };
+
+  const handleSignUp = async (e) => {
+    e.preventDefault(); if (!user) return; setAuthLoading(true);
+    try {
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'userRegistry', username.toLowerCase().trim());
+      const snap = await getDoc(ref);
+      if (snap.exists()) setLoginError("Bu kullanıcı adı alınmış.");
+      else {
+        await setDoc(ref, { username: username.trim(), password, grade: gradeSelect, streak: 1 });
+        setActivePage('login'); setLoginError("");
+      }
+    } catch (err) { setLoginError("Kayıt hatası."); }
+    setAuthLoading(false);
+  };
+
+  if (authLoading) return <div className="min-h-screen bg-slate-50 flex items-center justify-center"><Loader2 className="animate-spin text-blue-600" size={48} /></div>;
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-900 flex flex-col">
+      {['login', 'signup'].includes(activePage) ? (
+        <div className="relative flex-1 flex flex-col items-center justify-center p-4 overflow-hidden">
+          <MathBackground />
+          <Card className="w-full max-w-md relative z-20 p-8 shadow-2xl border-none backdrop-blur-md bg-white/95">
+             <div className="text-center mb-8"><Brain size={48} className="mx-auto text-blue-600 mb-4" /><h1 className="text-4xl font-black">MathQuest</h1></div>
+             <form onSubmit={activePage === 'login' ? handleLogin : handleSignUp} className="space-y-6">
+                <input type="text" value={username} onChange={e => setUsername(e.target.value)} className="w-full px-4 py-3 bg-slate-50 border rounded-xl" placeholder="Kullanıcı Adı" required />
+                <input type="password" value={password} onChange={e => setPassword(e.target.value)} className="w-full px-4 py-3 bg-slate-50 border rounded-xl" placeholder="Şifre" required />
+                {activePage === 'signup' && <select value={gradeSelect} onChange={e => setGradeSelect(Number(e.target.value))} className="w-full px-4 py-3 bg-slate-50 border rounded-xl"><option value={5}>5. Sınıf</option><option value={6}>6. Sınıf</option><option value={7}>7. Sınıf</option><option value={8}>8. Sınıf</option></select>}
+                {loginError && <div className="text-red-600 text-xs font-bold">{loginError}</div>}
+                {successMessage && <div className="text-green-600 text-xs font-bold flex items-center gap-2"><Check size={16} />{successMessage}</div>}
+                <Button type="submit" className="w-full py-4">{activePage === 'login' ? 'Giriş Yap' : 'Kayıt Ol'}</Button>
+                <button type="button" onClick={() => setActivePage(activePage === 'login' ? 'signup' : 'login')} className="w-full text-blue-600 text-sm font-bold">Hesap Değiştir</button>
+             </form>
+          </Card>
+        </div>
+      ) : (
+        <div className="flex-1 flex flex-col">
+          <header className="h-20 bg-white border-b border-slate-100 flex items-center justify-between px-6 z-30 shadow-sm">
+             <div className="flex items-center gap-2 cursor-pointer" onClick={() => setActivePage('profil')}><Brain className="text-blue-600" /><span className="font-black text-xl">MathQuest</span></div>
+             <div className="flex items-center gap-4"><button onClick={() => { setUserData(null); setActivePage('login'); }} className="text-red-400 font-bold"><LogOut size={20} /></button></div>
+          </header>
+          <div className="flex-1 flex overflow-hidden">
+             <aside className="w-72 bg-white border-r p-6 z-20 flex flex-col gap-2">
+                <div className="mb-8 flex items-center gap-4 p-4 bg-slate-50 rounded-2xl"><div className="w-10 h-10 bg-blue-600 rounded-full flex items-center justify-center text-white font-bold">{userData?.username?.[0].toUpperCase()}</div><div><h4 className="font-bold">{userData?.username}</h4><p className="text-xs text-slate-500">{userData?.grade}. Sınıf</p></div></div>
+                {[ { id: 'profil', icon: <User />, l: 'Profilim' }, { id: 'videos', icon: <Video />, l: 'Video Dersler' }, { id: 'tests', icon: <Gamepad2 />, l: 'Testlerim' }, { id: 'mathista', icon: <Brain />, l: 'Mathista' }, { id: 'help', icon: <HelpCircle />, l: 'Yardım' } ].map(t => (
+                  <button key={t.id} onClick={() => { setActivePage(t.id); setSelectedTheme(null); setIsSubMaintenance(false); }} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl font-bold ${activePage === t.id ? 'bg-blue-600 text-white' : 'text-slate-400 hover:bg-slate-50'}`}>{t.icon}<span>{t.l}</span></button>
+                ))}
+             </aside>
+             <main className="flex-1 overflow-y-auto p-10 bg-slate-50/30">
+               {activePage === 'profil' && <div className="max-w-4xl"><h1 className="text-3xl font-black mb-8">Profilim</h1><Card>Hoşgeldin {userData?.username}</Card></div>}
+               {activePage === 'home' && <><Hero /><GradeSelection onSelect={(id) => console.log(id)} /></>}
+               {(activePage === 'videos' || activePage === 'tests') && !selectedTheme && <div className="grid grid-cols-2 gap-6">{ALL_THEMES[userData?.grade]?.map(t => <div key={t.id} onClick={() => { setSelectedTheme(t); if(activePage === 'tests') setActivePage('test_selection'); else setIsSubMaintenance(true); }} className="bg-white p-8 rounded-2xl shadow-sm hover:shadow-xl cursor-pointer flex flex-col items-center text-center"><div className="mb-4 text-blue-500">{t.icon}</div><h3 className="font-bold">{t.title}</h3></div>)}</div>}
+               {activePage === 'test_selection' && selectedTheme && <div className="grid grid-cols-3 gap-6">{[1,2,3,4,5,6,7,8,9,10].map(n => <div key={n} onClick={() => { setCurrentTestId(n); setActivePage('test_player'); }} className="bg-white p-6 rounded-2xl shadow-sm hover:border-orange-400 border cursor-pointer font-bold text-center">Test {n}</div>)}</div>}
+               
+               {/* TestZone artık prop alarak çalışıyor */}
+               {activePage === 'test_player' && 
+                 <TestZone 
+                   selectedGrade={userData?.grade} 
+                   selectedTopic={selectedTheme} 
+                   currentTestId={currentTestId} 
+                   setActivePage={setActivePage} 
+                   userAnswers={userAnswers} 
+                   setUserAnswers={setUserAnswers}
+                   setExplanationModal={setExplanationModal} 
+                 />
+               }
+
+               {isSubMaintenance && <MaintenanceView onBack={() => { setIsSubMaintenance(false); if(activePage==='videos') setSelectedTheme(null); }} title={activePage==='videos'?"İçerik Hazırlanıyor":"Sorular Hazırlanıyor"} />}
+               {activePage === 'mathista' && <div className="h-full"><MathistaChat fullScreen={true} userData={userData} /></div>}
+               {activePage === 'help' && <MaintenanceView onBack={() => setActivePage('profil')} title="Yardım Merkezi" />}
+             </main>
+          </div>
+        </div>
+      )}
+      {userData && activePage !== 'mathista' && <button onClick={() => setShowMathistaModal(true)} className="fixed right-8 bottom-8 z-50 hover:scale-110 transition-all"><div className="w-16 h-16 bg-teal-500 rounded-full flex items-center justify-center shadow-xl text-white"><Brain size={32} /></div></button>}
+      {showMathistaModal && <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/50"><div className="w-full max-w-md relative"><button onClick={() => setShowMathistaModal(false)} className="absolute -top-12 right-0 text-white"><X /></button><MathistaChat userData={userData} onClose={() => setShowMathistaModal(false)} /></div></div>}
+      <IncorrectModal isOpen={explanationModal.open} explanation={explanationModal.text} isLoading={explanationModal.loading} onClose={() => setExplanationModal({...explanationModal, open:false})} />
+      <style dangerouslySetInnerHTML={{ __html: `
+        @keyframes diagonal { 0% { transform: translate(0, 0); } 100% { transform: translate(-50%, 50%); } }
+        @keyframes shake { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
+        @keyframes spin-slow { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        .animate-diagonal { animation: diagonal 60s linear infinite; }
+        .animate-diagonal-delayed { animation: diagonal 80s linear reverse infinite; }
+        .animate-shake { animation: shake 0.2s ease-in-out 0s 2; }
+        .animate-spin-slow { animation: spin-slow 15s linear infinite; }
+      `}} />
+    </div>
+  );
+}
+
+        // --- SENİN KODUN BURADA BİTİYOR ---
+        
+        // React uygulamasını ekrana basmak için gereken ufak ekleme
+        import { createRoot } from 'react-dom/client';
+        const root = createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
